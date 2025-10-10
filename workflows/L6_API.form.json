@@ -1,0 +1,31 @@
+{
+  "name": "L6_API",
+  "fields": [
+    {"name": "positive", "label": "正面提示词", "type": "textarea", "default": "A single girl with long hair, large breasts, wearing a shirt, black hair, showing her navel and midriff, with a belt, pants, a mole, arms raised, a crop top, a tattoo, denim material, arms behind her head, and jeans, depicted in a realistic style."},
+    {"name": "negative", "label": "负面提示词", "type": "textarea", "default": "ng_deepnegative_v1_75t,(badhandv4:1.2),EasyNegative,(worst quality:2),animation,blur,deformation,disfigurement,low quality,collage,grainy,logo,abstract,illustration,computer-generated,distortion,poor anatomy,poor hands,missing fingers,poor feet,extra fingers,variant hands,poor proportions,extra limbs,extra fingers,abnormal limbs,missing arms,missing legs,extra arms,extra legs,mutated straps,fused yurts,too many fingers,the whole movement is uncoordinated,the picture is weird,the picture is slow,the dress is too bold and exposed,,nsfw"},
+    {"name": "seed", "label": "随机种子", "type": "integer", "default": 1086072893879472},
+    {"name": "steps", "label": "步数", "type": "integer", "default": 120},
+    {"name": "cfg", "label": "CFG", "type": "number", "default": 7.5},
+    {"name": "sampler_name", "label": "采样器", "type": "select", "options": ["euler", "euler_a", "dpmpp_2m"], "default": "euler"},
+    {"name": "scheduler", "label": "调度器", "type": "select", "options": ["normal", "karras", "ddim_uniform"], "default": "karras"},
+    {"name": "denoise", "label": "降噪强度", "type": "number", "default": 1.0, "min": 0, "max": 1, "step": 0.01},
+    {"name": "width", "label": "宽度", "type": "integer", "default": 768},
+    {"name": "height", "label": "高度", "type": "integer", "default": 1280},
+    {"name": "batch_size", "label": "批量大小", "type": "integer", "default": 1},
+    {"name": "ckpt_name", "label": "模型(ckpt)", "type": "text", "default": "majicmixSombre_v20.safetensors"}
+  ],
+  "mapping": [
+    {"path": "5.inputs.seed", "value": "$seed"},
+    {"path": "5.inputs.steps", "value": "$steps"},
+    {"path": "5.inputs.cfg", "value": "$cfg"},
+    {"path": "5.inputs.sampler_name", "value": "$sampler_name"},
+    {"path": "5.inputs.scheduler", "value": "$scheduler"},
+    {"path": "5.inputs.denoise", "value": "$denoise"},
+    {"path": "3.inputs.text", "value": "$positive"},
+    {"path": "4.inputs.text", "value": "$negative"},
+    {"path": "6.inputs.width", "value": "$width"},
+    {"path": "6.inputs.height", "value": "$height"},
+    {"path": "6.inputs.batch_size", "value": "$batch_size"},
+    {"path": "1.inputs.ckpt_name", "value": "$ckpt_name"}
+  ]
+}

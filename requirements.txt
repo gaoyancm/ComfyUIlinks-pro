@@ -1,0 +1,8 @@
+flask
+python-dotenv
+werkzeug
+requests
+pandas
+openpyxl
+gunicorn
+Pillow
