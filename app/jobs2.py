@@ -6,6 +6,7 @@ from datetime import datetime
 from PIL import Image
 import mimetypes
 from werkzeug.utils import secure_filename
+import pandas as pd
 
 jobs_bp = Blueprint("jobs", __name__)
 
@@ -24,6 +25,102 @@ ALLOWED_PREVIEW_DIRS = {
     "assets/images": os.path.join(PROJECT_ROOT, "assets", "images"),
     "assets/audio": os.path.join(PROJECT_ROOT, "assets", "audio"),
 }
+
+
+def _outputs_root():
+    app = _flask_app or current_app
+    base = app.config.get("OUTPUTS_DIR", os.path.join(PROJECT_ROOT, "outputs"))
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def _artifact_local_path(job_id, filename, subfolder="", ensure_dir=True):
+    if not filename:
+        return None
+    root = os.path.join(_outputs_root(), job_id)
+    if ensure_dir:
+        os.makedirs(root, exist_ok=True)
+    elif not os.path.isdir(root):
+        return None
+    parts = []
+    for value in (subfolder, filename):
+        if not value:
+            continue
+        value = str(value).replace("\\", "/")
+        for chunk in value.split("/"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            safe = secure_filename(chunk)
+            if not safe:
+                safe = f"part_{len(parts)}"
+            parts.append(safe)
+    if not parts:
+        return None
+    path = os.path.join(root, *parts)
+    norm_path = os.path.normpath(path)
+    try:
+        if os.path.commonpath([os.path.abspath(root), os.path.abspath(norm_path)]) != os.path.abspath(root):
+            return None
+    except ValueError:
+        return None
+    if ensure_dir:
+        os.makedirs(os.path.dirname(norm_path), exist_ok=True)
+    return norm_path
+
+
+def _save_outputs_to_disk(job_id, artifacts, comfy_base):
+    if not artifacts:
+        return
+    for index, artifact in enumerate(artifacts, start=1):
+        filename = artifact.get("filename")
+        subfolder = artifact.get("subfolder", "")
+        if filename:
+            target_path = _artifact_local_path(job_id, filename, subfolder, ensure_dir=True)
+            if not target_path or os.path.exists(target_path):
+                continue
+            params = {
+                "filename": filename,
+                "subfolder": subfolder or "",
+                "type": artifact.get("type", "output"),
+            }
+            try:
+                resp = requests.get(f"{comfy_base}/view", params=params, stream=True, timeout=120)
+            except requests.RequestException:
+                continue
+            if resp.status_code != 200:
+                resp.close()
+                continue
+            tmp_path = f"{target_path}.tmp"
+            try:
+                with open(tmp_path, "wb") as fh:
+                    for chunk in resp.iter_content(8192):
+                        if chunk:
+                            fh.write(chunk)
+                os.replace(tmp_path, target_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except Exception:
+                        pass
+            finally:
+                resp.close()
+            continue
+        if artifact.get("kind") == "text" and artifact.get("text"):
+            text_name = f"text_{index:02d}.txt"
+            target_path = _artifact_local_path(job_id, text_name, ensure_dir=True)
+            if not target_path or os.path.exists(target_path):
+                continue
+            try:
+                with open(target_path, "w", encoding="utf-8") as fh:
+                    fh.write(artifact.get("text", ""))
+            except Exception:
+                if os.path.exists(target_path):
+                    try:
+                        os.remove(target_path)
+                    except Exception:
+                        pass
 
 @jobs_bp.get("/assets/preview")
 def preview_local_asset():
@@ -910,6 +1007,10 @@ def _run_job(job_id):
         )
         return
     _update_job(job_id, status="finished", progress=100, outputs=outputs, done_at=time.time(), file_outputs=file_outputs)
+    try:
+        _save_outputs_to_disk(job_id, file_outputs or outputs, comfy)
+    except Exception:
+        pass
 
 
 def _list_workflows_impl():
@@ -948,6 +1049,59 @@ def get_workflow_form(wf):
         except Exception as e:
             return jsonify({"ok": False, "msg": f"读取表单失败: {e}"}), 400
     return jsonify({"ok": True, "form": {"name": base, "fields": [], "mapping": []}})
+
+
+@jobs_bp.get("/workflows/<wf>/prompt-rows")
+@login_required
+def get_prompt_rows(wf):
+    base = os.path.splitext(os.path.basename(wf or ""))[0] or "prompt"
+    excel_path = os.path.join(PROJECT_ROOT, f"{base}.xlsx")
+    if not os.path.isfile(excel_path):
+        return jsonify({"ok": False, "msg": f"未找到 {base}.xlsx 文件"}), 404
+    try:
+        df = pd.read_excel(excel_path)
+    except Exception as exc:  # pragma: no cover - defensive
+        return jsonify({"ok": False, "msg": f"读取 {base}.xlsx 失败：{exc}"}), 500
+    rows = []
+    if not df.empty:
+        df = df.dropna(how="all")
+        for _, series in df.iterrows():
+            row = {}
+            has_value = False
+            for key, value in series.items():
+                col_name = str(key).strip()
+                if not col_name:
+                    continue
+                if col_name.lower().startswith("unnamed:"):
+                    continue
+                if pd.isna(value):
+                    continue
+                if isinstance(value, str):
+                    cleaned = value.strip()
+                    if cleaned == "":
+                        continue
+                    row[col_name] = cleaned
+                    has_value = True
+                    continue
+                if isinstance(value, pd.Timestamp):
+                    row[col_name] = value.isoformat()
+                    has_value = True
+                    continue
+                if isinstance(value, datetime):
+                    row[col_name] = value.isoformat()
+                    has_value = True
+                    continue
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    if isinstance(value, float) and abs(value - int(value)) < 1e-9:
+                        value = int(value)
+                    row[col_name] = value
+                    has_value = True
+                    continue
+                row[col_name] = value
+                has_value = True
+            if row and has_value:
+                rows.append(row)
+    return jsonify({"ok": True, "rows": rows, "total": len(rows)})
 
 
 @jobs_bp.post("/jobs")
@@ -1209,48 +1363,82 @@ def list_jobs():
 def download_single(job_id):
     j = _get_job(job_id)
     if not j:
-        return jsonify({"ok": False, "msg": "不存在的任务"}), 404
+        return jsonify({"ok": False, "msg": "任务不存在"}), 404
     filename = request.args.get("filename")
     subfolder = request.args.get("subfolder", "")
     ftype = request.args.get("type", "output")
     if not filename:
         return jsonify({"ok": False, "msg": "缺少 filename"}), 400
-    # proxy from the specific ComfyUI server used by this job
     comfy = j.get("comfy_url") or _comfy_url()
-    r = requests.get(f"{comfy}/view", params={"filename": filename, "subfolder": subfolder, "type": ftype}, stream=True, timeout=120)
+    artifact = {"filename": filename, "subfolder": subfolder, "type": ftype}
+    local_path = _artifact_local_path(job_id, filename, subfolder, ensure_dir=False)
+    if not (local_path and os.path.isfile(local_path)):
+        try:
+            _save_outputs_to_disk(job_id, [artifact], comfy)
+        except Exception:
+            pass
+        local_path = _artifact_local_path(job_id, filename, subfolder, ensure_dir=False)
+    if local_path and os.path.isfile(local_path):
+        mt = mimetypes.guess_type(local_path)[0] or "application/octet-stream"
+        return send_file(local_path, mimetype=mt, as_attachment=True, download_name=filename)
+    r = requests.get(
+        f"{comfy}/view",
+        params={"filename": filename, "subfolder": subfolder, "type": ftype},
+        stream=True,
+        timeout=120,
+    )
     if r.status_code != 200:
         return jsonify({"ok": False, "msg": r.text}), 502
     from flask import Response
-    resp = Response(r.iter_content(8192), content_type=r.headers.get("Content-Type","application/octet-stream"))
-    disp_name = filename
-    resp.headers['Content-Disposition'] = f'attachment; filename="{disp_name}"'
+    resp = Response(r.iter_content(8192), content_type=r.headers.get("Content-Type", "application/octet-stream"))
+    resp.headers["Content-Disposition"] = f'attachment; filename="{filename}"'
     return resp
-
 
 @jobs_bp.get("/jobs/<job_id>/download.zip")
 def download_zip(job_id):
     j = _get_job(job_id)
     if not j:
-        return jsonify({"ok": False, "msg": "不存在的任务"}), 404
+        return jsonify({"ok": False, "msg": "任务不存在"}), 404
     artifacts = j.get("file_outputs") or [a for a in j.get("outputs", []) if a.get("filename")]
     if not artifacts:
-        return jsonify({"ok": False, "msg": "该任务没有可下载的产物"}), 400
+        return jsonify({"ok": False, "msg": "当前任务没有可下载的产物"}), 400
     comfy = j.get("comfy_url") or _comfy_url()
+    try:
+        _save_outputs_to_disk(job_id, artifacts, comfy)
+    except Exception:
+        pass
     buf = io.BytesIO()
-    with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as zf:
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for a in artifacts:
-            params = {"filename": a.get("filename"), "subfolder": a.get("subfolder",""), "type": a.get("type","output")}
+            filename = a.get("filename")
+            if not filename:
+                continue
+            subfolder = a.get("subfolder", "")
+            arc_parts = []
+            if subfolder:
+                arc_parts.extend([p for p in str(subfolder).replace("\\", "/").split("/") if p])
+            arc_parts.append(filename)
+            arcname = "/".join(arc_parts) or filename
+            local_path = _artifact_local_path(job_id, filename, subfolder, ensure_dir=False)
+            if local_path and os.path.isfile(local_path):
+                try:
+                    zf.write(local_path, arcname)
+                except Exception:
+                    pass
+                continue
+            params = {"filename": filename, "subfolder": subfolder or "", "type": a.get("type", "output")}
             try:
-                r = requests.get(f"{comfy}/view", params=params, timeout=120)
+                resp = requests.get(f"{comfy}/view", params=params, timeout=120)
+            except requests.RequestException:
+                continue
+            if resp.status_code != 200:
+                continue
+            try:
+                zf.writestr(arcname, resp.content)
             except Exception:
                 continue
-            if r.status_code != 200:
-                continue
-            arcname = a.get("filename") or f"file_{len(zf.namelist())+1}"
-            zf.writestr(arcname, r.content)
     buf.seek(0)
     return send_file(buf, mimetype='application/zip', as_attachment=True, download_name=f'{job_id}.zip')
-
 
 @jobs_bp.get("/health")
 def health():

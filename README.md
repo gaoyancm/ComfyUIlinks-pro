@@ -8,6 +8,7 @@
 - **任务编排**：后台线程维护内置队列，按顺序向目标 ComfyUI 服务器提交 `/prompt` 请求并轮询状态。
 - **多服务器支持**：每个工作流可绑定独立 ComfyUI 地址，兼容 ngrok、Cloudflare 隧道等外网映射。
 - **结果预览与下载**：任务完成后展示缩略图、支持单图下载与 ZIP 打包，全部请求按任务记录的 `comfy_url` 代理。
+- **表单批量导入**：主页提供“一键导入”按钮，会按所选工作流同名的 Excel（如 `L4_API.xlsx`）逐行自动填写表单、提交并等待任务完成，方便批量生成。
 - **管理后台**：管理员可配置“工作流 → 服务器”映射并做健康检查，配置保存在 `workflows/servers.json`。
 
 ## 目录结构
@@ -17,6 +18,7 @@
 - `workflows/`：ComfyUI 工作流 JSON 及表单定义；`servers.json` 保存服务器映射。
 - `uploads/`：用户上传的临时文件目录（需可写）。
 - `results/`：任务产物缓存目录（可选，可映射到持久化存储）。
+- `outputs/`：门户在任务完成时自动保存的生成物副本，便于服务端备份和下载。
 - `assets/`：预置素材（`images/`、`audio/`）。
 - `scripts/`：生产运行脚本。
 - `tools/`：辅助脚本，如 `user_admin.py`。
@@ -48,7 +50,7 @@
    关键项：
    - `COMFY_URL`：默认 ComfyUI 服务器地址（未单独映射时使用）。
    - `SECRET_KEY`：Flask 会话密钥，建议使用随机字符串。
-   - `UPLOAD_DIR` / `RESULTS_DIR`：可覆盖保存目录，默认 `uploads/`、`results/`。
+   - UPLOAD_DIR / RESULTS_DIR / OUTPUTS_DIR: override upload, history cache and artifact output directories (defaults: uploads/, results/, outputs/).
 4. **准备用户账号**
    - 复制 `users.csv.example` 为 `users.csv`，填写 `username/password_hash/expire_at/role`。
    - 或使用工具脚本：
@@ -154,6 +156,50 @@
    ```
 6. 如需暴露公网，可使用 Nginx/Caddy 等反向代理到 5000 端口并配置 HTTPS。
 
+## 工作流 Excel 批量导入说明
+`static/app_main.js` 中的“一键导入”按钮会读取项目根目录下、与当前工作流同名的 Excel 文件（例如选中 `L4_API.json` 时读取 `L4_API.xlsx`）。每一行会按列名匹配表单字段并依次提交任务；若单元格留空，则保留页面默认值。列名为空或以 `Unnamed:` 开头的列会被忽略。支持的单元格类型如下：
+
+- **文本**：会去除首尾空格后填入；
+- **数值**：整数与浮点数会保持原值（浮点数近似整数时会自动转为整数）；
+- **布尔**：在前端按勾选状态填充；
+- **日期/时间**：会被转换为 ISO8601 字符串（例如 `2024-05-01T08:00:00`）。
+
+表格处理时会跳过完全空的行；若需要暂停导入，可刷新页面或在导入完成前关闭窗口。
+
+### 手工验证导入流程
+1. **准备测试数据**：在项目根目录放置与工作流同名的 Excel（如 `L4_API.xlsx`），第一行为表头，列名需与表单字段一致。只填写需要覆盖的字段即可，留空的列会采用页面默认值。
+2. **启动开发服务**：执行 `python -m app`（或 `flask --app app run --port 4000` 等命令），确认可以通过浏览器访问门户首页。
+3. **选择目标工作流**：登录后在主页选择要验证的工作流，检查动态生成的表单字段是否与表格列对应。
+4. **点击“一键导入”**：按钮会依次读取对应 Excel 的每一行，填充表单并自动提交。界面底部的导入状态会显示当前处理的行号、提交结果以及等待队列的进度。
+5. **确认任务产物**：每个作业完成后，页面会更新对应缩略图和下载链接。全部行处理完毕后，导入状态区域会提示“导入完成”。如需重新导入，可刷新页面或更新表格后再次点击按钮。
+
+## 让 Codex 拥有创建 Pull Request 权限
+若希望在本地或 CI/CD 环境中让 Codex（或其他自动化代理）直接推送分支并发起 PR，可按照以下步骤配置：
+
+1. **创建具备仓库写入权限的访问令牌**  
+   登录 GitHub，进入 *Settings → Developer settings → Personal access tokens*，创建一个 Fine-grained token 或 Classic token。Scope 至少包含 `repo`，对于私有仓库需勾选全部 `repo` 权限。
+2. **在运行环境中安全注入令牌**  
+   将令牌保存到环境变量（如 `GITHUB_TOKEN`）或 Git 凭证管理器，避免写入代码仓库。确保 Codex 执行 `git push` 或调用 GitHub API 时能够自动读取该凭证。
+3. **配置远程仓库地址并验证推送权限**  
+   在本地仓库执行 `git remote add origin <repo_url>`（若尚未配置），随后运行 `git push -u origin <branch>` 检查是否能成功将分支推送到远程。
+4. **使用 GitHub CLI 或 API 创建 PR**  
+   - 命令行：安装 GitHub CLI，运行 `gh auth login` 使用上述令牌登录，之后在目标分支执行 `gh pr create`。
+   - API：在脚本中调用 GitHub REST/GraphQL API 的 `Pulls` 接口，使用 `Authorization: token <TOKEN>` 头部提交 PR 请求体。
+
+完成以上配置后，Codex 即可在具备写入权限的分支上提交代码，并通过 CLI 或 API 自动创建拉取请求。
+
+## 快速重新登录
+如果账号未正常退出，刷新时提示“该账号已在其他位置登录”，可以按以下步骤清空会话并立即重新登录：
+1. 关闭当前门户标签页，或改用浏览器无痕窗口，避免旧的 Cookie 继续生效。
+2. 在项目根目录执行命令清空 `active_sessions.json`：
+   ```bash
+   python -c "import json, pathlib; path = pathlib.Path('active_sessions.json'); path.write_text(json.dumps({}), encoding='utf-8')"
+   ```
+   - 若文件不存在，可跳过此步骤。
+   - 在 Windows PowerShell 同样执行上述命令即可。
+3. 刷新登录页，输入账号密码重新登录。
+
+> 说明：`active_sessions.json` 用于限制账号的并发登录，清空文件不会影响其他功能，适合在账号被异常占用时手动恢复。
 ## 常见问题
 - **预览/下载失败**：检查后台映射的服务器地址及目标 ComfyUI `/view`、`/prompt` 接口是否可达；外网隧道需保持在线。
 - **中文乱码**：确保 CSV/JSON 均为 UTF-8 编码，服务端已设置 `JSON_AS_ASCII=False`。

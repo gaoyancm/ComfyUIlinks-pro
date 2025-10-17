@@ -5,6 +5,8 @@ import os
 import csv
 import json
 from datetime import datetime
+import time
+import tempfile
 
 auth_bp = Blueprint("auth", __name__)
 BASE_DIR = os.path.dirname(os.path.dirname(__file__))
@@ -24,10 +26,26 @@ def load_active_sessions():
 
 
 def save_active_sessions(sessions):
-    tmp = SESSIONS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(sessions, f)
-    os.replace(tmp, SESSIONS_FILE)
+    directory = os.path.dirname(SESSIONS_FILE) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="active_sessions_", suffix=".json", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(sessions, f)
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, SESSIONS_FILE)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 @auth_bp.before_app_request
@@ -38,13 +56,26 @@ def _enforce_single_session():
         return
     sessions = load_active_sessions()
     rec = sessions.get(u)
-    now = datetime.utcnow().timestamp()
-    if not rec or rec.get("sid") != sid or now - rec.get("last_seen", 0) > INACTIVITY_SECONDS:
-        if rec and now - rec.get("last_seen", 0) > INACTIVITY_SECONDS:
-            sessions.pop(u, None)
-            save_active_sessions(sessions)
+    now = time.time()
+    if not rec:
+        # Session file was reset or missing; revive the current cookie state.
+        sessions[u] = {"sid": sid, "last_seen": now}
+        save_active_sessions(sessions)
+        return
+
+    if rec.get("sid") != sid:
         session.clear()
         return
+
+    last_seen = rec.get("last_seen", 0)
+    if not isinstance(last_seen, (int, float)):
+        last_seen = 0
+    if now - last_seen > INACTIVITY_SECONDS:
+        sessions.pop(u, None)
+        save_active_sessions(sessions)
+        session.clear()
+        return
+
     rec["last_seen"] = now
     sessions[u] = rec
     save_active_sessions(sessions)

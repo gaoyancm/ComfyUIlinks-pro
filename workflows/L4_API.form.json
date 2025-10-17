@@ -12,7 +12,7 @@
     {"name": "width", "label": "宽度", "type": "integer", "default": 512, "min": 64},
     {"name": "height", "label": "高度", "type": "integer", "default": 512, "min": 64},
     {"name": "batch_size", "label": "批量大小", "type": "integer", "default": 1, "min": 1},
-    {"name": "ckpt_name", "label": "模型(ckpt)", "type": "text", "default": "v1-5-pruned-emaonly-fp16.safetensors"},
+    {"name": "ckpt_name", "label": "模型(ckpt)", "type": "select", "default": "v1-5-pruned-emaonly-fp16.safetensors", "options": ["v1-5-pruned-emaonly-fp16.safetensors", "512-inpainting-ema.safetensors"]},
     {"name": "filename_prefix", "label": "保存前缀", "type": "text", "default": "ComfyUI"}
   ],
   "mapping": [

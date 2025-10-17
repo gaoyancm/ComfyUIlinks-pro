@@ -1,6 +1,18 @@
 // ComfyUI Portal main page logic
 const $ = (s)=>document.querySelector(s);
 
+function cssEscape(name){
+  if(typeof name !== 'string'){ return name; }
+  if(window.CSS && typeof window.CSS.escape === 'function'){
+    return window.CSS.escape(name);
+  }
+  return name.replace(/[^a-zA-Z0-9_\-]/g, '\\$&');
+}
+
+function sleep(ms){
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 function escapeHtml(str){
   return (str ?? '').toString()
     .replace(/&/g, '&amp;')
@@ -451,6 +463,8 @@ function renderField(container, f){
   }
   if(f.default !== undefined && f.default !== null){
     input.value = f.default;
+  }else if(f.type === 'select' && input.options.length){
+    input.value = input.options[0].value;
   }
   wrap.appendChild(input);
   if(f.help){
@@ -846,38 +860,12 @@ function startSubmitCooldown(seconds, prefixText){
     clearInterval(submitCooldownTimer);
     submitCooldownTimer = null;
   }
-  let remaining = Math.max(0, seconds|0);
-  const formatMessage = () => {
-    const countdownText = `您在“${remaining}”秒之后才能再次提交`;
-    if(prefixText){
-      const suffix = prefixText.endsWith('。') ? '' : '。';
-      respEl.textContent = `${prefixText}${suffix}${countdownText}`;
-    }else{
-      respEl.textContent = countdownText;
-    }
-  };
-  submitBtn.disabled = true;
-  formatMessage();
-  if(remaining <= 0){
-    submitBtn.disabled = false;
-    if(prefixText){ respEl.textContent = prefixText; }
-    return;
+  submitBtn.disabled = false;
+  if(prefixText){
+    respEl.textContent = prefixText;
+  }else if(respEl.textContent){
+    respEl.textContent = '';
   }
-  submitCooldownTimer = setInterval(() => {
-    remaining -= 1;
-    if(remaining <= 0){
-      clearInterval(submitCooldownTimer);
-      submitCooldownTimer = null;
-      submitBtn.disabled = false;
-      if(prefixText){
-        respEl.textContent = prefixText;
-      }else{
-        respEl.textContent = '';
-      }
-      return;
-    }
-    formatMessage();
-  }, 1000);
 }
 
 async function loadForm(wfname){
@@ -909,11 +897,15 @@ async function loadForm(wfname){
 function bindSubmit(){
   const form = document.getElementById('jobForm');
   const submitBtn = form.querySelector('button[type="submit"]');
-  form.addEventListener('submit', async (e)=>{
-    e.preventDefault();
-    if(submitBtn){ submitBtn.disabled = true; }
+
+  async function handleSubmit(options = {}){
+    const {
+      successMessage,
+      preserveMessage = false,
+    } = options;
     const respBox = document.getElementById('createResp');
-    if(respBox){ respBox.textContent = ''; }
+    if(submitBtn){ submitBtn.disabled = true; }
+    if(respBox && !preserveMessage){ respBox.textContent = ''; }
     const wfName = getCurrentWorkflow();
     if(requiresAudioSync(wfName)){
       const audioField = form.querySelector('input[name="audio_duration"]');
@@ -923,22 +915,24 @@ function bindSubmit(){
         const durationVal = parseFloat(durationField.value);
         if(Number.isFinite(audioVal) && Number.isFinite(durationVal)){
           if(audioVal <= 0 || durationVal <= 0){
-            if(submitBtn){ submitBtn.disabled = false; }
-            if(respBox){ respBox.textContent = '提交失败：音频时长和生成时长必须大于 0。'; }
+            const msg = '提交失败：音频时长和生成时长必须大于 0。';
+            if(respBox){ respBox.textContent = msg; }
             (durationVal <= 0 ? durationField : audioField).focus();
-            return;
+            if(submitBtn){ submitBtn.disabled = false; }
+            return {ok: false, error: msg};
           }
           const maxAllowed = Math.max(audioVal * 2, audioVal + 10);
           if(durationVal > maxAllowed){
-            if(submitBtn){ submitBtn.disabled = false; }
-            if(respBox){ respBox.textContent = '提交失败：生成时长需要与音频时长接近，请调整“生成时长(秒)”字段。'; }
+            const msg = '提交失败：生成时长需要与音频时长接近，请调整“生成时长(秒)”字段。';
+            if(respBox){ respBox.textContent = msg; }
             durationField.focus();
-            return;
+            if(submitBtn){ submitBtn.disabled = false; }
+            return {ok: false, error: msg};
           }
         }
       }
     }
-    const fd = new FormData(e.target);
+    const fd = new FormData(form);
     let cooldownStarted = false;
     const dirStates = getDirectoryStates(form);
     const trackDirUpload = shouldTrackDirectoryUpload(wfName)
@@ -956,30 +950,37 @@ function bindSubmit(){
           const message = uploadErr && uploadErr.message ? uploadErr.message : String(uploadErr);
           if(respBox){ respBox.textContent = `提交失败：${message}`; }
           markDirectoryUploadError(dirStates, message);
-          return;
+          if(submitBtn){ submitBtn.disabled = false; }
+          return {ok: false, error: message};
         }
         j = uploadRes.data;
         if(!(uploadRes.status >= 200 && uploadRes.status < 300) && !j.ok){
           const msg = j && (j.error || j.message);
           const statusLabel = `${uploadRes.status || ''} ${uploadRes.statusText || ''}`.trim();
           const fallback = statusLabel ? `服务器返回错误（${statusLabel}）` : '服务器返回错误';
-          if(respBox){ respBox.textContent = `提交失败：${msg || fallback}`; }
-          markDirectoryUploadError(dirStates, msg || fallback);
-          return;
+          const message = msg || fallback;
+          if(respBox){ respBox.textContent = `提交失败：${message}`; }
+          markDirectoryUploadError(dirStates, message);
+          if(submitBtn){ submitBtn.disabled = false; }
+          return {ok: false, error: message};
         }
       }else{
         const res = await fetch('/api/jobs', {method:'POST', body:fd});
         try{
           j = await parseJsonResponse(res, '提交任务');
         }catch(parseErr){
-          if(respBox){ respBox.textContent = `提交失败：${parseErr.message || parseErr}`; }
-          return;
+          const message = parseErr && parseErr.message ? parseErr.message : String(parseErr);
+          if(respBox){ respBox.textContent = `提交失败：${message}`; }
+          if(submitBtn){ submitBtn.disabled = false; }
+          return {ok: false, error: message};
         }
         if(!res.ok && !j.ok){
           const msg = j && (j.error || j.message);
           const fallback = `服务器返回错误（${res.status} ${res.statusText}）`;
-          if(respBox){ respBox.textContent = `提交失败：${msg || fallback}`; }
-          return;
+          const message = msg || fallback;
+          if(respBox){ respBox.textContent = `提交失败：${message}`; }
+          if(submitBtn){ submitBtn.disabled = false; }
+          return {ok: false, error: message};
         }
       }
       if(j && j.ok){
@@ -992,15 +993,18 @@ function bindSubmit(){
           ? `${baseSuccess}。帧文件已上传完成，可点击“开始轮询”按钮查看任务状态。`
           : baseSuccess;
         const cooldownSeconds = getCooldownSecondsForWorkflow(wfName);
-        startSubmitCooldown(cooldownSeconds, successText);
+        startSubmitCooldown(cooldownSeconds, successMessage || successText);
         applyLongWorkflowNotice(wfName);
         cooldownStarted = true;
+        return {ok: true, jobId: j.job_id, response: j};
       }else{
         const msg = j && j.error ? `提交失败：${j.error}` : '提交失败，请稍后重试。';
         if(respBox){ respBox.textContent = msg; }
         if(trackDirUpload){
           markDirectoryUploadError(dirStates, (j && j.error) || '提交失败，请稍后重试。');
         }
+        if(submitBtn){ submitBtn.disabled = false; }
+        return {ok: false, error: msg};
       }
     }catch(err){
       const message = err && err.message ? err.message : String(err);
@@ -1008,10 +1012,19 @@ function bindSubmit(){
       if(trackDirUpload){
         markDirectoryUploadError(dirStates, message);
       }
+      if(submitBtn){ submitBtn.disabled = false; }
+      return {ok: false, error: `提交失败：${message}`};
     }finally{
       if(!cooldownStarted && submitBtn){ submitBtn.disabled = false; }
     }
+  }
+
+  form.addEventListener('submit', (e)=>{
+    e.preventDefault();
+    handleSubmit();
   });
+
+  window.PortalSubmitJob = handleSubmit;
 }
 
 async function updateQueue(){
@@ -1024,15 +1037,128 @@ async function updateQueue(){
   }catch{}
 }
 
+async function fetchJobStatus(jobId){
+  const r = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/status`);
+  return parseJsonResponse(r, '获取任务状态');
+}
+
+function updateJobStatusUI(jobId, j){
+  if(!j){ return false; }
+  const detail = document.getElementById('detailsPre');
+  if(detail){
+    detail.textContent = JSON.stringify(j, null, 2);
+  }
+  document.getElementById('stateText').textContent = j.status || '-';
+  if(j.workflow){
+    applyLongWorkflowNotice(j.workflow);
+  }else{
+    applyLongWorkflowNotice(getCurrentWorkflow());
+  }
+  const jobErrorEl = document.getElementById('jobError');
+  if(jobErrorEl){
+    let message = '';
+    if(j.status === 'error'){
+      message = j.error ? `任务失败：${j.error}` : '任务失败：未返回具体原因。';
+    }else if(j.status === 'timeout'){
+      message = j.error ? `任务超时：${j.error}` : '任务超时：长时间未收到服务器响应。';
+    }else if(j.error && j.status !== 'finished'){
+      message = j.error.startsWith('提示：') ? j.error : `提示：${j.error}`;
+    }
+    jobErrorEl.textContent = message;
+    jobErrorEl.style.display = message ? '' : 'none';
+  }
+  updateQueue();
+  const pw = document.getElementById('progWrap');
+  const pb = document.getElementById('progBar');
+  const pt = document.getElementById('progText');
+  if(j.ok){
+    const p = Math.max(0, Math.min(100, j.progress||0));
+    pb.style.width = p + '%';
+    pt.textContent = `${j.status||''} · ${p}%`;
+    const show = (j.status==='queued' || j.status==='submitting' || j.status==='running');
+    pw.style.display = show ? 'block' : 'none';
+  }
+  if(j.ok && Array.isArray(j.outputs) && j.outputs.length){
+    const workflowName = j.workflow || getCurrentWorkflow();
+    const rawOutputs = j.outputs || [];
+    const outputs = filterOutputsForPreview(rawOutputs, workflowName);
+    const fileOutputs = (j.file_outputs || rawOutputs).filter(o => o && o.filename);
+    const parts = outputs.map(o => {
+      if(!o){ return ''; }
+      if(o.kind === 'text' && o.text){
+        return `<div class=\"artifact artifact-text\"><div class=\"artifact-caption\">文本输出</div><pre>${escapeHtml(o.text)}</pre></div>`;
+      }
+      if(o.kind === 'video' && o.filename){
+        const url = `/api/jobs/${jobId}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        const dl = `/api/jobs/${jobId}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        const type = o.format || 'video/mp4';
+        return `<div class=\"artifact artifact-video\"><div class=\"artifact-caption\">视频输出：${escapeHtml(o.filename || '')}</div><video controls preload=\"metadata\" src=\"${url}\" type=\"${escapeHtml(type)}\"></video><div><a href=\"${dl}\">下载</a></div></div>`;
+      }
+      if(o.kind === 'audio' && o.filename){
+        const url = `/api/jobs/${jobId}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        const dl = `/api/jobs/${jobId}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        return `<div class=\"artifact artifact-audio\"><div class=\"artifact-caption\">音频输出：${escapeHtml(o.filename || '')}</div><audio controls preload=\"none\" src=\"${url}\"></audio><div><a href=\"${dl}\">下载</a></div></div>`;
+      }
+      if(o.kind === 'image' && o.filename){
+        const url = `/api/jobs/${jobId}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        const dl = `/api/jobs/${jobId}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        return `<div class=\"artifact artifact-image\"><img class=\"thumb\" src=\"${url}\" alt=\"${escapeHtml(o.filename || '')}\" /><div><a href=\"${dl}\">下载</a></div></div>`;
+      }
+      if(o.filename){
+        const url = `/api/jobs/${jobId}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        const dl = `/api/jobs/${jobId}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
+        return `<div class=\"artifact\"><div class=\"artifact-caption\">${escapeHtml(o.filename || '文件')}</div><a href=\"${url}\" target=\"_blank\">预览</a> · <a href=\"${dl}\">下载</a></div>`;
+      }
+      return '';
+    }).join('');
+    const zip = fileOutputs.length ? `<div class=\"artifact-zip\"><a href=\"/api/jobs/${jobId}/download.zip\">下载全部文件为 ZIP</a></div>` : '';
+    document.getElementById('images').innerHTML = zip + parts;
+  }
+  return Boolean(j.ok && (!Array.isArray(j.outputs) || !j.outputs.length)
+    && (j.status==='queued' || j.status==='running' || j.status==='submitting'));
+}
+
+async function waitForJobCompletion(jobId, options = {}){
+  const { updateUI = true, interval = 2000 } = options;
+  while(true){
+    let data;
+    try{
+      data = await fetchJobStatus(jobId);
+    }catch(err){
+      const error = err instanceof Error ? err : new Error(String(err));
+      throw error;
+    }
+    if(updateUI){
+      updateJobStatusUI(jobId, data);
+    }
+    if(!data || !data.ok){
+      const message = data && (data.error || data.msg) ? (data.error || data.msg) : '任务状态无效';
+      const error = new Error(message);
+      error.jobStatus = data;
+      throw error;
+    }
+    const status = data.status || '';
+    if(status === 'finished'){
+      return data;
+    }
+    if(status === 'error' || status === 'timeout'){
+      const message = data.error || `任务${status}`;
+      const error = new Error(message);
+      error.jobStatus = data;
+      throw error;
+    }
+    await sleep(interval);
+  }
+}
+
 function bindPoll(){
-  document.getElementById('btnPoll').addEventListener('click', async ()=>{
+  document.getElementById('btnPoll').addEventListener('click', ()=>{
     const id = document.getElementById('jobId').value.trim();
     if(!id) return;
     async function step(){
       let j;
       try{
-        const r = await fetch(`/api/jobs/${id}/status`);
-        j = await parseJsonResponse(r, '获取任务状态');
+        j = await fetchJobStatus(id);
       }catch(err){
         console.error(err);
         document.getElementById('stateText').textContent = '获取任务状态失败';
@@ -1040,80 +1166,154 @@ function bindPoll(){
         if(detailErr) detailErr.textContent = `${err}`;
         return;
       }
-      // 仅在详情中保留原始 JSON
-      const detail = document.getElementById('detailsPre');
-      if(detail) detail.textContent = JSON.stringify(j,null,2);
-      // 顶部简要信息
-      document.getElementById('stateText').textContent = j.status || '-';
-      if(j.workflow){
-        applyLongWorkflowNotice(j.workflow);
-      }else{
-        applyLongWorkflowNotice(getCurrentWorkflow());
-      }
-      const jobErrorEl = document.getElementById('jobError');
-      if(jobErrorEl){
-        let message = '';
-        if(j.status === 'error'){
-          message = j.error ? `任务失败：${j.error}` : '任务失败：未返回具体原因。';
-        }else if(j.status === 'timeout'){
-          message = j.error ? `任务超时：${j.error}` : '任务超时：长时间未收到服务器响应。';
-        }else if(j.error && j.status !== 'finished'){
-          message = j.error.startsWith('提示：') ? j.error : `提示：${j.error}`;
-        }
-        jobErrorEl.textContent = message;
-        jobErrorEl.style.display = message ? '' : 'none';
-      }
-      updateQueue();
-      const pw = document.getElementById('progWrap');
-      const pb = document.getElementById('progBar');
-      const pt = document.getElementById('progText');
-      if(j.ok){
-        const p = Math.max(0, Math.min(100, j.progress||0));
-        pb.style.width = p + '%';
-        pt.textContent = `${j.status||''} · ${p}%`;
-        const show = (j.status==='queued' || j.status==='submitting' || j.status==='running');
-        pw.style.display = show ? 'block' : 'none';
-      }
-      if(j.ok && Array.isArray(j.outputs) && j.outputs.length){
-        const workflowName = j.workflow || getCurrentWorkflow();
-        const rawOutputs = j.outputs || [];
-        const outputs = filterOutputsForPreview(rawOutputs, workflowName);
-        const fileOutputs = (j.file_outputs || rawOutputs).filter(o => o && o.filename);
-        const parts = outputs.map(o => {
-          if(!o){ return ''; }
-          if(o.kind === 'text' && o.text){
-            return `<div class=\"artifact artifact-text\"><div class=\"artifact-caption\">文本输出</div><pre>${escapeHtml(o.text)}</pre></div>`;
-          }
-          if(o.kind === 'video' && o.filename){
-            const url = `/api/jobs/${id}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            const dl = `/api/jobs/${id}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            const type = o.format || 'video/mp4';
-            return `<div class=\"artifact artifact-video\"><div class=\"artifact-caption\">视频输出：${escapeHtml(o.filename || '')}</div><video controls preload=\"metadata\" src=\"${url}\" type=\"${escapeHtml(type)}\"></video><div><a href=\"${dl}\">下载</a></div></div>`;
-          }
-          if(o.kind === 'audio' && o.filename){
-            const url = `/api/jobs/${id}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            const dl = `/api/jobs/${id}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            return `<div class=\"artifact artifact-audio\"><div class=\"artifact-caption\">音频输出：${escapeHtml(o.filename || '')}</div><audio controls preload=\"none\" src=\"${url}\"></audio><div><a href=\"${dl}\">下载</a></div></div>`;
-          }
-          if(o.kind === 'image' && o.filename){
-            const url = `/api/jobs/${id}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            const dl = `/api/jobs/${id}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            return `<div class=\"artifact artifact-image\"><img class=\"thumb\" src=\"${url}\" alt=\"${escapeHtml(o.filename || '')}\" /><div><a href=\"${dl}\">下载</a></div></div>`;
-          }
-          if(o.filename){
-            const url = `/api/jobs/${id}/comfy/view?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            const dl = `/api/jobs/${id}/download?filename=${encodeURIComponent(o.filename)}&subfolder=${encodeURIComponent(o.subfolder||'')}&type=${encodeURIComponent(o.type||'output')}`;
-            return `<div class=\"artifact\"><div class=\"artifact-caption\">${escapeHtml(o.filename || '文件')}</div><a href=\"${url}\" target=\"_blank\">预览</a> · <a href=\"${dl}\">下载</a></div>`;
-          }
-          return '';
-        }).join('');
-        const zip = fileOutputs.length ? `<div class=\"artifact-zip\"><a href=\"/api/jobs/${id}/download.zip\">下载全部文件为 ZIP</a></div>` : '';
-        document.getElementById('images').innerHTML = zip + parts;
-      } else if(j.ok && (j.status==='queued' || j.status==='running' || j.status==='submitting')){
+      const shouldContinue = updateJobStatusUI(id, j);
+      if(shouldContinue){
         setTimeout(step, 1200);
       }
     }
     step();
+  });
+}
+
+function normalizeValueForForm(val){
+  if(val === null || typeof val === 'undefined'){ return ''; }
+  if(typeof val === 'number'){
+    if(!Number.isFinite(val)){ return ''; }
+    return `${val}`;
+  }
+  if(typeof val === 'boolean'){ return val ? 'true' : 'false'; }
+  return `${val}`;
+}
+
+function applyValueToElements(elements, value){
+  if(!elements || !elements.length){ return; }
+  const values = Array.isArray(value) ? value.map(normalizeValueForForm) : [normalizeValueForForm(value)];
+  elements.forEach(el => {
+    const tag = (el.tagName || '').toLowerCase();
+    const type = (el.type || '').toLowerCase();
+    if(type === 'checkbox'){
+      if(el.value){
+        el.checked = values.includes(normalizeValueForForm(el.value));
+      }else{
+        const truthy = ['true', '1', 'yes', 'y', 'on'];
+        el.checked = truthy.includes((values[0] || '').toLowerCase());
+      }
+      el.dispatchEvent(new Event('change', {bubbles:true}));
+      return;
+    }
+    if(type === 'radio'){
+      el.checked = values.includes(normalizeValueForForm(el.value));
+      if(el.checked){
+        el.dispatchEvent(new Event('change', {bubbles:true}));
+      }
+      return;
+    }
+    if(tag === 'select'){
+      const target = values[0];
+      const previous = el.value;
+      el.value = target;
+      if(el.value !== target){
+        const opt = Array.from(el.options || []).find(option => normalizeValueForForm(option.value) === target || normalizeValueForForm(option.text) === target);
+        if(opt){ el.value = opt.value; }
+      }
+      if(el.value !== previous){
+        el.dispatchEvent(new Event('change', {bubbles:true}));
+      }
+      return;
+    }
+    const targetValue = values[0];
+    if(el.value !== targetValue){
+      el.value = targetValue;
+      el.dispatchEvent(new Event('input', {bubbles:true}));
+      el.dispatchEvent(new Event('change', {bubbles:true}));
+    }
+  });
+}
+
+function fillFormWithRow(form, row){
+  if(!form || !row || typeof row !== 'object'){ return; }
+  Object.entries(row).forEach(([name, value]) => {
+    if(!name){ return; }
+    const selector = `[name="${cssEscape(name)}"]`;
+    const elements = form.querySelectorAll(selector);
+    if(!elements.length){ return; }
+    applyValueToElements(Array.from(elements), value);
+  });
+}
+
+async function fetchPromptRows(workflow){
+  const res = await fetch(`/api/workflows/${encodeURIComponent(workflow)}/prompt-rows`);
+  const data = await parseJsonResponse(res, '读取 prompt.xlsx');
+  if(!res.ok || !data.ok){
+    const msg = data && (data.msg || data.error);
+    const fallback = `${res.status} ${res.statusText}`.trim();
+    throw new Error(msg || `读取 prompt.xlsx 失败（${fallback || '请求错误'}）`);
+  }
+  return data.rows || [];
+}
+
+function setupAutoImport(){
+  const btn = document.getElementById('btnAutoImport');
+  const form = document.getElementById('jobForm');
+  if(!btn || !form){ return; }
+  const state = { running: false, originalText: btn.textContent };
+  btn.addEventListener('click', async ()=>{
+    const respBox = document.getElementById('createResp');
+    if(state.running){
+      if(respBox){ respBox.textContent = '一键导入正在执行，请稍候…'; }
+      return;
+    }
+    const workflow = getCurrentWorkflow();
+    if(!workflow){
+      if(respBox){ respBox.textContent = '请先选择工作流后再导入。'; }
+      return;
+    }
+    if(typeof window.PortalSubmitJob !== 'function'){
+      if(respBox){ respBox.textContent = '提交功能尚未初始化，请刷新页面后重试。'; }
+      return;
+    }
+    state.running = true;
+    btn.disabled = true;
+    btn.textContent = '导入中…';
+    try{
+      const baseName = (workflow || '').replace(/\.json$/i, '') || workflow || 'prompt';
+      const excelName = `${baseName}.xlsx`;
+      if(respBox){ respBox.textContent = `正在读取 ${excelName}…`; }
+      const rows = await fetchPromptRows(workflow);
+      if(!rows.length){
+        if(respBox){ respBox.textContent = `${excelName} 中没有可导入的数据。`; }
+        return;
+      }
+      for(let i=0; i<rows.length; i++){
+        const row = rows[i];
+        fillFormWithRow(form, row);
+        const indexLabel = `第 ${i+1}/${rows.length} 条`;
+        if(respBox){ respBox.textContent = `${indexLabel}提交中…`; }
+        const submitRes = await window.PortalSubmitJob({ successMessage: `${indexLabel}提交成功，等待任务完成…` });
+        if(!submitRes || !submitRes.ok || !submitRes.jobId){
+          const rawErr = submitRes && submitRes.error ? submitRes.error : '提交失败';
+          const displayErr = rawErr.replace(/^提交失败：/, '');
+          if(respBox){ respBox.textContent = `${indexLabel}提交失败：${displayErr}`; }
+          return;
+        }
+        try{
+          await waitForJobCompletion(submitRes.jobId, { updateUI: true, interval: 2000 });
+        }catch(err){
+          const msg = err && err.message ? err.message : '任务执行失败';
+          if(respBox){ respBox.textContent = `${indexLabel}任务执行失败：${msg}`; }
+          return;
+        }
+        if(respBox){ respBox.textContent = `${indexLabel}任务已完成，准备下一条…`; }
+      }
+      if(respBox){ respBox.textContent = `一键导入完成，共提交 ${rows.length} 条任务。`; }
+    }catch(err){
+      const msg = err && err.message ? err.message : String(err);
+      if(respBox){ respBox.textContent = `一键导入失败：${msg}`; }
+    }finally{
+      state.running = false;
+      btn.disabled = false;
+      btn.textContent = state.originalText;
+    }
   });
 }
 
@@ -1123,6 +1323,7 @@ async function PortalMain(){
   await loadWorkflows();
   bindSubmit();
   bindPoll();
+  setupAutoImport();
   // 详情开关
   const tgl = document.getElementById('btnToggleDetails');
   if(tgl){
@@ -1136,3 +1337,4 @@ async function PortalMain(){
 }
 
 window.PortalMain = PortalMain;
+window.PortalWaitForJobCompletion = waitForJobCompletion;
